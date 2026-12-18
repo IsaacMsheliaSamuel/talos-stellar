@@ -514,7 +514,11 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     if (options.signal) {
       options.signal.addEventListener(
         "abort",
-        () => this.handleAbort(new JobTrackAbortedError(this.jobId, "trackJob aborted")),
+        () => {
+          // Always cancel in-flight requests, including the terminal result read.
+          this.abortController.abort();
+          this.handleAbort(new JobTrackAbortedError(this.jobId, "trackJob aborted"));
+        },
         { once: true },
       );
     }
@@ -1040,8 +1044,9 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   }): Promise<void> {
     if (this.isTerminal || this.isClosed) return;
     this.isTerminal = true;
-    // Release stream readers and timers before the final read (#1516).
-    this.cleanup();
+    // Release stream readers and timers before the final read (#1516), but keep
+    // the abort signal live until the terminal read finishes (#1790).
+    this.releaseResources();
 
     if (
       details.revision != null &&
@@ -1058,15 +1063,26 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     try {
       finalJob = isCompleteJob(details.job)
         ? { ...details.job, id: this.jobId, status: details.status }
-        : await this.client.getJobResult(this.jobId);
+        : await this.client.getJobResult(this.jobId, {
+            signal: this.abortController.signal,
+          });
     } catch (error) {
+      this.cleanup();
       if (this.isClosed) return;
-      this.setState("terminal", { status: "error" });
-      this.enqueue({ kind: "error", error });
-      this.rejectResult(error);
+      const terminalError = this.options.signal?.aborted
+        ? new JobTrackAbortedError(this.jobId, "trackJob aborted")
+        : error;
+      this.setState("terminal", {
+        status: terminalError instanceof JobTrackAbortedError ? "aborted" : "error",
+      });
+      this.enqueue({ kind: "error", error: terminalError });
+      this.rejectResult(terminalError);
       return;
     }
-    if (this.isClosed) return;
+    if (this.isClosed) {
+      this.cleanup();
+      return;
+    }
     this.setState("terminal", { source: details.source, status: details.status });
 
     const resultEvent: TrackJobEvent = {
@@ -1091,6 +1107,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     this.enqueue({ kind: "value", value: resultEvent });
     this.enqueue({ kind: "return", value: finalJob });
     this.resolveResult(finalJob);
+    this.cleanup();
   }
 
   private async failJob(status: string, job?: any): Promise<void> {
@@ -1143,6 +1160,10 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
   // ── Abort & Cleanup ─────────────────────────────────────────────────────────
 
   private handleAbort(error: unknown): void {
+    // Always abort the controller so an in-flight terminal result read can be
+    // cancelled (#1790). If a terminal outcome is already being finalized,
+    // completeJob will surface the abort.
+    this.abortController.abort();
     if (this.isClosed || this.isTerminal) return;
     this.isClosed = true;
     this.isTerminal = true;
@@ -1189,9 +1210,7 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
     });
   }
 
-  private cleanup(): void {
-    if (this.isCleanedUp) return;
-    this.isCleanedUp = true;
+  private releaseResources(): void {
     if (this.stream) {
       try {
         this.stream.close();
@@ -1203,6 +1222,12 @@ export class JobTracker implements AsyncIterableIterator<TrackJobEvent, Commerce
       clearTimeout(t);
     }
     this.activeTimers.clear();
+  }
+
+  private cleanup(): void {
+    if (this.isCleanedUp) return;
+    this.isCleanedUp = true;
+    this.releaseResources();
     this.abortController.abort();
   }
 

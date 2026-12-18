@@ -489,6 +489,36 @@ describe("TalosClient.trackJob (#1017)", () => {
       );
     });
 
+    it("passes the tracker abort signal to the final result read", async () => {
+      const streamResponse = sseResponse(
+        sseStream('event: done\ndata: {"status":"completed"}\n\n'),
+      );
+      const finalJob = makeJob("completed", null, { answer: 42 });
+      let signalAtCall: AbortSignal | undefined;
+      let abortedAtCall: boolean | undefined;
+      const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/progress")) return Promise.resolve(streamResponse);
+        if (url.includes("/result")) {
+          signalAtCall = init?.signal ?? undefined;
+          abortedAtCall = init?.signal?.aborted;
+          return Promise.resolve(jsonResponse(finalJob));
+        }
+        return Promise.reject(new Error(`Unexpected url: ${url}`));
+      });
+      const client = new TalosClient({
+        baseUrl: "https://api.example.com",
+        fetch: fetchMock as any,
+      });
+
+      const tracker = client.trackJob("job-1017");
+      await vi.runAllTimersAsync();
+
+      await expect(tracker.result).resolves.toEqual(finalJob);
+      expect(signalAtCall).toBeDefined();
+      // The signal must still be live while the terminal lookup is in flight.
+      expect(abortedAtCall).toBe(false);
+    });
+
     it("rejects a failed final read instead of returning a fabricated job", async () => {
       const streamResponse = sseResponse(
         sseStream('event: done\ndata: {"id":"job-1017","status":"completed","result":{"answer":42}}\n\n'),
@@ -496,10 +526,11 @@ describe("TalosClient.trackJob (#1017)", () => {
       const finalReadError = new Error("final job read failed");
       const client = new TalosClient({
         baseUrl: "https://api.example.com",
-        fetch: vi.fn().mockImplementation((url: string) =>
+        fetch: vi.fn().mockImplementation((url: string, init?: RequestInit) =>
           url.includes("/progress")
             ? Promise.resolve(streamResponse)
-            : Promise.reject(finalReadError),
+            : (expect(init?.signal?.aborted).toBe(false),
+              Promise.reject(finalReadError)),
         ),
       });
       const tracker = client.trackJob("job-1017", { staleAfterMs: 0 });
@@ -508,6 +539,53 @@ describe("TalosClient.trackJob (#1017)", () => {
 
       await expect(tracker.result).rejects.toThrow("final job read failed");
       expect(tracker.state).toBe("terminal");
+    });
+
+    it("surfaces an abort during the final result read", async () => {
+      const streamResponse = sseResponse(
+        sseStream('event: done\ndata: {"status":"completed"}\n\n'),
+      );
+      let notifyFinalFetchStarted!: () => void;
+      const finalFetchStarted = new Promise<void>((resolve) => {
+        notifyFinalFetchStarted = resolve;
+      });
+      let signalAtCall: AbortSignal | undefined;
+      const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/progress")) return Promise.resolve(streamResponse);
+        if (url.includes("/result")) {
+          signalAtCall = init?.signal ?? undefined;
+          notifyFinalFetchStarted();
+          return new Promise((_, reject) => {
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("Aborted", "AbortError")),
+              { once: true },
+            );
+          });
+        }
+        return Promise.reject(new Error(`Unexpected url: ${url}`));
+      });
+      const client = new TalosClient({
+        baseUrl: "https://api.example.com",
+        fetch: fetchMock as any,
+      });
+      const controller = new AbortController();
+      const tracker = client.trackJob("job-1017", { signal: controller.signal });
+      const iteration = (async () => {
+        for await (const _ of tracker) {
+          // consume
+        }
+      })();
+      const rejection = expect(iteration).rejects.toThrow(JobTrackAbortedError);
+
+      await finalFetchStarted;
+      expect(signalAtCall).toBeDefined();
+      expect(signalAtCall?.aborted).toBe(false);
+      controller.abort();
+      await vi.runAllTimersAsync();
+
+      await rejection;
+      await expect(tracker.result).rejects.toThrow(JobTrackAbortedError);
     });
   });
 
